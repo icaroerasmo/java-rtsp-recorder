@@ -121,11 +121,27 @@ public class FfmpegService {
                 forEach(this::ffmpegFutureSubmitter);
     }
 
-    private void deleteDoneSegmentsList(String camName) {
+    void deleteDoneSegmentsList(String camName) {
         try {
             final Path segmentsList = Paths.get(
                     javaRtspProperties.getStorageProperties().getTmpFolder(),
                     "." + camName + "_done_segments");
+
+            // Move whatever the list still references before dropping it: the list is
+            // rewritten from scratch by the next segment, so anything left only here
+            // would become an orphan in tmp the moment the file is deleted.
+            if (Files.exists(segmentsList)) {
+                final List<String> listedSegments = Files.readAllLines(segmentsList);
+                if (!listedSegments.isEmpty()) {
+                    try {
+                        ffmpegUtil.moveFilesToRecordsFolder(listedSegments);
+                    } catch (Exception e) {
+                        log.warn("Cam {}: could not move listed segments before removing the list: {}",
+                                camName, e.getMessage());
+                    }
+                }
+            }
+
             if (Files.deleteIfExists(segmentsList)) {
                 log.info("Cam {}: removed stale done-segments list from previous run.", camName);
             }

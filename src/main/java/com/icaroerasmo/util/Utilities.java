@@ -4,6 +4,8 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.log4j.Log4j2;
 import org.springframework.stereotype.Component;
 
+import java.util.concurrent.TimeUnit;
+
 @Log4j2
 @Component
 @RequiredArgsConstructor
@@ -66,15 +68,32 @@ public class Utilities {
     }
 
     public void killProcess(Process process) {
-        if(process != null) {
-            process.destroy();
-            try {
-                process.getInputStream().close();
-                process.getOutputStream().close();
-                process.getErrorStream().close();
-            } catch (Exception e) {
-                log.error("Error closing process streams", e);
+
+        if(process == null) {
+            return;
+        }
+
+        process.destroy();
+
+        // A process stuck in a write() on a full pipe or on disk does not leave on its
+        // own after the terminate signal, so escalate to a forced kill if it is still
+        // alive after the grace period.
+        try {
+            if(!process.waitFor(5, TimeUnit.SECONDS)) {
+                process.destroyForcibly();
+                process.waitFor(5, TimeUnit.SECONDS);
             }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            process.destroyForcibly();
+        }
+
+        try {
+            process.getInputStream().close();
+            process.getOutputStream().close();
+            process.getErrorStream().close();
+        } catch (Exception e) {
+            log.error("Error closing process streams", e);
         }
     }
 }

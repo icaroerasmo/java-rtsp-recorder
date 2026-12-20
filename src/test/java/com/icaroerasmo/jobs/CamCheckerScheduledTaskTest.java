@@ -112,6 +112,55 @@ class CamCheckerScheduledTaskTest {
         assertTrue(recorder.started.isEmpty());
     }
 
+    @Test
+    void runningCameraWithoutSegmentListIsRestartedWhenOlderThanThreshold(@TempDir Path tempDir) {
+        RtspProperties rtspProperties = new RtspProperties();
+        rtspProperties.setCameras(List.of(camera("e")));
+
+        StorageProperties storageProperties = new StorageProperties();
+        storageProperties.setTmpFolder(tempDir.toString());
+
+        JavaRtspProperties props =
+                new JavaRtspProperties(rtspProperties, storageProperties, new RcloneProperties());
+        FutureStorage futureStorage = new FutureStorage();
+        futureStorage.put("e", "main", new RunningFuture());
+        // Older than 3x videoDuration (default 5m -> 15m) with no segment list at all:
+        // the process never produced a segment and must not keep unlimited immunity.
+        futureStorage.putStartTime("e", System.currentTimeMillis() - 16 * 60000L);
+
+        FfmpegServiceRecorder recorder = new FfmpegServiceRecorder();
+        CamCheckerScheduledTask task = new CamCheckerScheduledTask(
+                new NotificationPublisherStub(), props, futureStorage, recorder, new PropertiesUtil());
+
+        task.checkIfCamsAreOnline();
+
+        assertTrue(recorder.started.contains("e"));
+    }
+
+    @Test
+    void runningCameraWithoutSegmentListIsNotRestartedWhileYoung(@TempDir Path tempDir) {
+        RtspProperties rtspProperties = new RtspProperties();
+        rtspProperties.setCameras(List.of(camera("f")));
+
+        StorageProperties storageProperties = new StorageProperties();
+        storageProperties.setTmpFolder(tempDir.toString());
+
+        JavaRtspProperties props =
+                new JavaRtspProperties(rtspProperties, storageProperties, new RcloneProperties());
+        FutureStorage futureStorage = new FutureStorage();
+        futureStorage.put("f", "main", new RunningFuture());
+        futureStorage.putStartTime("f", System.currentTimeMillis());
+
+        FfmpegServiceRecorder recorder = new FfmpegServiceRecorder();
+        CamCheckerScheduledTask task = new CamCheckerScheduledTask(
+                new NotificationPublisherStub(), props, futureStorage, recorder, new PropertiesUtil());
+
+        task.checkIfCamsAreOnline();
+
+        // Still inside the cooldown: the process may be completing its first segment.
+        assertTrue(recorder.started.isEmpty());
+    }
+
     private static RtspProperties.Camera camera(String name) {
         RtspProperties.Camera camera = new RtspProperties.Camera();
         camera.setName(name);

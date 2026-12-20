@@ -194,6 +194,51 @@ class FutureStorageTest {
     }
 
     @Test
+    void deleteDestroysProcessBeforeRemovingReference() {
+        FutureStorage storage = new FutureStorage();
+        storage.put("cam1", "main", new StubFuture(false, false));
+        TrackedProcess process = new TrackedProcess();
+        storage.putProcess("cam1", process);
+        process.attach(storage, "cam1");
+
+        storage.delete("cam1");
+
+        assertTrue(process.destroyed);
+        assertTrue(process.forciblyDestroyed);
+        // The reference must still be in place while the process is being destroyed,
+        // otherwise an old ffmpeg could outlive its replacement.
+        assertTrue(process.stillReferencedOnDestroy);
+        assertNull(storage.getProcess("cam1"));
+    }
+
+    @Test
+    void deleteDestroysProcessEvenWithoutStoredFutures() {
+        FutureStorage storage = new FutureStorage();
+        TrackedProcess process = new TrackedProcess();
+        storage.putProcess("cam1", process);
+        process.attach(storage, "cam1");
+
+        storage.delete("cam1");
+
+        assertTrue(process.forciblyDestroyed);
+        assertNull(storage.getProcess("cam1"));
+    }
+
+    @Test
+    void deleteByThreadNameKeepsProcessAlive() {
+        FutureStorage storage = new FutureStorage();
+        storage.put("cam1", "main", new StubFuture(false, false));
+        storage.put("cam1", "outputLogsFuture", new StubFuture(false, false));
+        TrackedProcess process = new TrackedProcess();
+        storage.putProcess("cam1", process);
+
+        storage.delete("cam1", "outputLogsFuture");
+
+        assertFalse(process.forciblyDestroyed);
+        assertNotNull(storage.getProcess("cam1"));
+    }
+
+    @Test
     void storesMultipleThreadsUnderSameName() {
         FutureStorage storage = new FutureStorage();
         Future<?> a = new StubFuture(false, false);
@@ -236,6 +281,63 @@ class FutureStorageTest {
 
         @Override
         public void destroy() {
+        }
+    }
+
+    /** Process stand-in that records how it was destroyed and what was referenced at that moment. */
+    private static class TrackedProcess extends Process {
+        private FutureStorage storage;
+        private String storedName;
+        private boolean destroyed;
+        private boolean forciblyDestroyed;
+        private boolean stillReferencedOnDestroy;
+
+        private void attach(FutureStorage storage, String storedName) {
+            this.storage = storage;
+            this.storedName = storedName;
+        }
+
+        @Override
+        public boolean isAlive() {
+            return true;
+        }
+
+        @Override
+        public void destroy() {
+            destroyed = true;
+        }
+
+        @Override
+        public Process destroyForcibly() {
+            destroyed = true;
+            forciblyDestroyed = true;
+            stillReferencedOnDestroy = storage != null && storage.getProcess(storedName) == this;
+            return this;
+        }
+
+        @Override
+        public java.io.OutputStream getOutputStream() {
+            return java.io.OutputStream.nullOutputStream();
+        }
+
+        @Override
+        public java.io.InputStream getInputStream() {
+            return java.io.InputStream.nullInputStream();
+        }
+
+        @Override
+        public java.io.InputStream getErrorStream() {
+            return java.io.InputStream.nullInputStream();
+        }
+
+        @Override
+        public int waitFor() {
+            return 0;
+        }
+
+        @Override
+        public int exitValue() {
+            throw new IllegalThreadStateException();
         }
     }
 }

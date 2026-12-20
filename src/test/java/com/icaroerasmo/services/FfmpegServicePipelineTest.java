@@ -88,7 +88,7 @@ class FfmpegServicePipelineTest {
         service = new FfmpegService(
                 javaRtspProperties, executor, runner, propertiesUtil,
                 futureStorage, ffmpegUtil, publisher);
-        mover = new FileMoverScheduledTask(ffmpegUtil, javaRtspProperties);
+        mover = new FileMoverScheduledTask(ffmpegUtil, javaRtspProperties, propertiesUtil);
         checker = new CamCheckerScheduledTask(
                 publisher, javaRtspProperties, futureStorage, service, propertiesUtil);
     }
