@@ -13,6 +13,7 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.nio.file.attribute.FileTime;
 import java.util.List;
 import java.util.stream.Stream;
 
@@ -118,11 +119,71 @@ class FileMoverScheduledTaskTest {
                 new JavaRtspProperties(rtspProperties, storageProperties, new RcloneProperties());
         FfmpegUtil ffmpegUtil = new FfmpegUtil(storageProperties, new PropertiesUtil());
 
-        new FileMoverScheduledTask(ffmpegUtil, javaRtspProperties).filesMover();
+        new FileMoverScheduledTask(ffmpegUtil, javaRtspProperties, new PropertiesUtil()).filesMover();
 
         // A disabled camera must be left untouched: its segment is not moved out of tmp.
         // (the empty records folder is cleaned up by deleteEmptyFolders, so only assert on tmp)
         assertTrue(Files.exists(tmpFolder.resolve(SEGMENT_FILE)));
+    }
+
+    @Test
+    void orphanSegmentOlderThanTwiceVideoDurationIsMoved(@TempDir Path tempDir) throws IOException {
+        Path tmpFolder = Files.createDirectories(tempDir.resolve("tmp"));
+        Path recordsFolder = Files.createDirectories(tempDir.resolve("records"));
+
+        String orphan = "camA_2024-05-20_16-00-00.mkv";
+        Files.write(tmpFolder.resolve(orphan), new byte[]{1});
+        Files.setLastModifiedTime(tmpFolder.resolve(orphan),
+                FileTime.fromMillis(System.currentTimeMillis() - 3600000));
+
+        // The list only references a single segment: the orphan is never listed because
+        // a muxer restart rewrote the list from scratch.
+        Files.write(tmpFolder.resolve(SEGMENT_FILE), new byte[]{1});
+        Files.write(tmpFolder.resolve(".camA_done_segments"), List.of(SEGMENT_FILE));
+
+        moverTask(tmpFolder, recordsFolder, "camA").filesMover();
+
+        assertFalse(Files.exists(tmpFolder.resolve(orphan)));
+        assertTrue(fileExistsUnder(recordsFolder, orphan));
+        assertTrue(fileExistsUnder(recordsFolder, SEGMENT_FILE));
+    }
+
+    @Test
+    void recentSegmentIsNotMovedAsOrphan(@TempDir Path tempDir) throws IOException {
+        Path tmpFolder = Files.createDirectories(tempDir.resolve("tmp"));
+        Path recordsFolder = Files.createDirectories(tempDir.resolve("records"));
+
+        String recent = "camA_2024-05-20_16-00-00.mkv";
+        Files.write(tmpFolder.resolve(recent), new byte[]{1});
+        Files.write(tmpFolder.resolve(".camA_done_segments"), List.of(SEGMENT_FILE));
+
+        moverTask(tmpFolder, recordsFolder, "camA").filesMover();
+
+        // Fresh mtime: the muxer may still be writing it, so it must stay in tmp.
+        assertTrue(Files.exists(tmpFolder.resolve(recent)));
+    }
+
+    @Test
+    void invalidOrphanDoesNotAbortRemainingOrphans(@TempDir Path tempDir) throws IOException {
+        Path tmpFolder = Files.createDirectories(tempDir.resolve("tmp"));
+        Path recordsFolder = Files.createDirectories(tempDir.resolve("records"));
+
+        String invalid = "bogus_not_a_date.mkv";
+        String valid = "camA_2024-05-20_17-00-00.mkv";
+
+        Files.write(tmpFolder.resolve(invalid), new byte[]{1});
+        Files.write(tmpFolder.resolve(valid), new byte[]{1});
+        Files.setLastModifiedTime(tmpFolder.resolve(invalid),
+                FileTime.fromMillis(System.currentTimeMillis() - 3600000));
+        Files.setLastModifiedTime(tmpFolder.resolve(valid),
+                FileTime.fromMillis(System.currentTimeMillis() - 3600000));
+
+        Files.write(tmpFolder.resolve(".camA_done_segments"), List.of(SEGMENT_FILE));
+
+        moverTask(tmpFolder, recordsFolder, "camA").filesMover();
+
+        assertTrue(fileExistsUnder(recordsFolder, valid));
+        assertTrue(Files.exists(tmpFolder.resolve(invalid)));
     }
 
     private static FileMoverScheduledTask moverTask(Path tmpFolder, Path recordsFolder, String... cameraNames) {
@@ -142,7 +203,7 @@ class FileMoverScheduledTaskTest {
                 new JavaRtspProperties(rtspProperties, storageProperties, new RcloneProperties());
         FfmpegUtil ffmpegUtil = new FfmpegUtil(storageProperties, new PropertiesUtil());
 
-        return new FileMoverScheduledTask(ffmpegUtil, javaRtspProperties);
+        return new FileMoverScheduledTask(ffmpegUtil, javaRtspProperties, new PropertiesUtil());
     }
 
     private static boolean fileExistsUnder(Path root, String fileName) throws IOException {
