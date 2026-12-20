@@ -129,6 +129,8 @@ public class FfmpegCommandParser implements CommandParser {
             command.add(ffmpegCommandParser.getBinaryPath() != null ?
                     ffmpegCommandParser.getBinaryPath() : "ffmpeg");
             command.add("-nostdin");
+            command.add("-loglevel");
+            command.add("error");
             command.add("-fflags");
             command.add("+genpts+discardcorrupt");
             command.add("-rtsp_transport");

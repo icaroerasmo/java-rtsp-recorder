@@ -63,6 +63,8 @@ class FfmpegCommandParserTest {
         List<String> expected = List.of(
                 "ffmpeg",
                 "-nostdin",
+                "-loglevel",
+                "error",
                 "-fflags",
                 "+genpts+discardcorrupt",
                 "-rtsp_transport",
@@ -105,9 +107,22 @@ class FfmpegCommandParserTest {
     void buildsCommandStringJoinedBySpaces() {
         String command = fullCopyBuilder().build();
 
-        assertTrue(command.startsWith("ffmpeg -nostdin -fflags +genpts+discardcorrupt -rtsp_transport tcp"));
+        assertTrue(command.startsWith("ffmpeg -nostdin -loglevel error -fflags +genpts+discardcorrupt -rtsp_transport tcp"));
         assertTrue(command.contains(" -c copy "));
         assertTrue(command.endsWith(TMP_PATH + "/" + CAMERA_NAME + "%Y-%m-%d_%H-%M-%S.mkv"));
+    }
+
+    @Test
+    void setsLoglevelErrorBeforeInput() {
+        List<String> command = fullCopyBuilder().buildAsList();
+
+        assertTrue(command.contains("-loglevel"));
+        assertEquals("error", command.get(command.indexOf("-loglevel") + 1));
+        // Must sit between -nostdin and -fflags, i.e. before -i, so only real ffmpeg
+        // errors reach the log listeners of AbstractRunner.
+        assertEquals("-nostdin", command.get(command.indexOf("-loglevel") - 1));
+        assertEquals("-fflags", command.get(command.indexOf("-loglevel") + 2));
+        assertTrue(command.indexOf("-loglevel") < command.indexOf("-i"));
     }
 
     @Test
