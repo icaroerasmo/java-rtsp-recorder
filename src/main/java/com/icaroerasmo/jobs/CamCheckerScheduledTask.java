@@ -70,9 +70,22 @@ public class CamCheckerScheduledTask {
         // making it the true health indicator. The video file keeps getting written to even
         // when the segmenter is stuck, so checking its lastModified is unreliable.
         long segmentListAge = getSegmentListAge(camName, tmpFolder);
+        long processAge = System.currentTimeMillis() - futureStorage.getStartTime(camName);
 
         if (segmentListAge < 0) {
-            log.debug("Cam {}: no segment list found yet, skipping staleness check", camName);
+            // No list at all: a freshly (re)started process may still be completing its
+            // first segment, but one that is older than the stale threshold never
+            // produced anything and must not keep unlimited immunity just because the
+            // list file does not exist yet.
+            if (processAge <= staleThresholdMs) {
+                log.debug("Cam {}: no segment list found yet, process is {}ms old (threshold {}ms), skipping staleness check",
+                        camName, processAge, staleThresholdMs);
+                return;
+            }
+
+            log.warn("Cam {}: running for {}ms without producing any segment (threshold: {}ms). Killing zombie and restarting...",
+                    camName, processAge, staleThresholdMs);
+            killAndRestart(camName);
             return;
         }
 
@@ -80,7 +93,6 @@ public class CamCheckerScheduledTask {
         // segment before judging it stale. Without this, a stale segment list left
         // over from a previous run makes the checker kill the new process every 60s
         // before it can ever finish a segment, creating an unrecoverable restart loop.
-        long processAge = System.currentTimeMillis() - futureStorage.getStartTime(camName);
         if (processAge < videoDurationMs) {
             log.debug("Cam {}: process started {}ms ago (< {}ms), skipping staleness check", camName, processAge, videoDurationMs);
             return;
@@ -89,19 +101,23 @@ public class CamCheckerScheduledTask {
         if (segmentListAge > staleThresholdMs) {
             log.warn("Cam {} is running but segment list was last updated {}ms ago (threshold: {}ms). Killing zombie and restarting...",
                     camName, segmentListAge, staleThresholdMs);
-            publisher.publishText(MessagesEnum.CAM_CHECKER_NOT_RECORDING, camName);
-
-            Process zombieProcess = futureStorage.getProcess(camName);
-            if (zombieProcess != null) {
-                log.warn("Cam {}: destroying zombie process pid {}", camName, zombieProcess.pid());
-                zombieProcess.destroyForcibly();
-            }
-
-            futureStorage.delete(camName);
-            ffmpegService.start(camName);
+            killAndRestart(camName);
         } else {
             log.debug("Cam {}: segment list updated {}ms ago — healthy", camName, segmentListAge);
         }
+    }
+
+    private void killAndRestart(String camName) {
+        publisher.publishText(MessagesEnum.CAM_CHECKER_NOT_RECORDING, camName);
+
+        Process zombieProcess = futureStorage.getProcess(camName);
+        if (zombieProcess != null) {
+            log.warn("Cam {}: destroying zombie process pid {}", camName, zombieProcess.pid());
+            zombieProcess.destroyForcibly();
+        }
+
+        futureStorage.delete(camName);
+        ffmpegService.start(camName);
     }
 
     private long getSegmentListAge(String camName, String tmpFolder) {

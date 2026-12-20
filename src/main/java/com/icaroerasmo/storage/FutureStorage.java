@@ -51,6 +51,7 @@ public class FutureStorage {
         var threadMap = get(name);
 
         if(threadMap == null) {
+            destroyProcess(name);
             return;
         }
 
@@ -68,8 +69,25 @@ public class FutureStorage {
         threadMap.values().forEach(future -> future.cancel(true));
         threadMap.clear();
         threads.remove(name);
-        processes.remove(name);
+        destroyProcess(name);
         startTimes.remove(name);
+    }
+
+    // The stored process is destroyed before its reference is dropped: an old ffmpeg
+    // left alive would keep writing to the same done-segments list as its replacement,
+    // giving the file two concurrent writers.
+    private void destroyProcess(String name) {
+        Process process = processes.get(name);
+
+        if(process == null) {
+            return;
+        }
+
+        if(process.isAlive()) {
+            process.destroyForcibly();
+        }
+
+        processes.remove(name, process);
     }
 
     public boolean isRunning(String name) {
