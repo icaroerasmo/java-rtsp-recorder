@@ -44,16 +44,18 @@ class FrozenFrameDetectorTest {
     Path tempDir;
 
     @Test
-    void frozenSegmentWithDifferentSourceHashIsReported() throws IOException {
+    void frozenSegmentWithDifferentSourceHashIsReportedAfterTwoCycles() throws IOException {
         ProcessRunnerStub runner = new ProcessRunnerStub();
         runner.segmentHash(30, FROZEN_HASH);
         runner.segmentHash(90, FROZEN_HASH);
         runner.sourceHash(OTHER_HASH);
         writeSegment(SEGMENT_NAME, OLD_ENOUGH_MS, ENOUGH_BYTES);
+        FrozenFrameDetector detector = detector(runner);
 
-        assertTrue(detector(runner).isStreamFrozen(CAM));
+        assertFalse(detector.isStreamFrozen(CAM));
+        assertTrue(detector.isStreamFrozen(CAM));
 
-        assertEquals(3, runner.commands.size());
+        assertEquals(6, runner.commands.size());
 
         // Both samples come from the segment being written, 60s apart.
         assertTrue(runner.commands.get(0).contains("-ss 30"));
@@ -72,15 +74,52 @@ class FrozenFrameDetectorTest {
     }
 
     @Test
+    void segmentAgeComesFromTheNameEvenWhenMtimeKeepsMoving() throws IOException {
+        // A stuck stream keeps writing the same frame, so the file mtime is always
+        // fresh. Only the timestamp in the name tells how old the segment really is.
+        ProcessRunnerStub runner = new ProcessRunnerStub();
+        runner.segmentHash(30, FROZEN_HASH);
+        runner.segmentHash(90, FROZEN_HASH);
+        runner.sourceHash(OTHER_HASH);
+        writeSegment(SEGMENT_NAME, 5_000L, ENOUGH_BYTES);
+        FrozenFrameDetector detector = detector(runner);
+
+        assertFalse(detector.isStreamFrozen(CAM));
+        assertTrue(detector.isStreamFrozen(CAM));
+    }
+
+    @Test
+    void aStaticSceneBetweenCyclesResetsTheCandidate() throws IOException {
+        ProcessRunnerStub runner = new ProcessRunnerStub();
+        runner.segmentHash(30, FROZEN_HASH);
+        runner.segmentHash(90, FROZEN_HASH);
+        writeSegment(SEGMENT_NAME, OLD_ENOUGH_MS, ENOUGH_BYTES);
+        FrozenFrameDetector detector = detector(runner);
+
+        runner.sourceHash(OTHER_HASH);
+        assertFalse(detector.isStreamFrozen(CAM));
+
+        // Scene froze for a while: the candidate must be forgotten.
+        runner.sourceHash(FROZEN_HASH);
+        assertFalse(detector.isStreamFrozen(CAM));
+
+        runner.sourceHash(OTHER_HASH);
+        assertFalse(detector.isStreamFrozen(CAM));
+        assertTrue(detector.isStreamFrozen(CAM));
+    }
+
+    @Test
     void staticSceneWithMatchingSourceHashIsNotReported() throws IOException {
         ProcessRunnerStub runner = new ProcessRunnerStub();
         runner.segmentHash(30, FROZEN_HASH);
         runner.segmentHash(90, FROZEN_HASH);
         runner.sourceHash(FROZEN_HASH);
         writeSegment(SEGMENT_NAME, OLD_ENOUGH_MS, ENOUGH_BYTES);
+        FrozenFrameDetector detector = detector(runner);
 
-        assertFalse(detector(runner).isStreamFrozen(CAM));
-        assertEquals(3, runner.commands.size());
+        assertFalse(detector.isStreamFrozen(CAM));
+        assertFalse(detector.isStreamFrozen(CAM));
+        assertEquals(6, runner.commands.size());
     }
 
     @Test
@@ -102,7 +141,7 @@ class FrozenFrameDetectorTest {
         runner.segmentHash(30, FROZEN_HASH);
         runner.segmentHash(90, FROZEN_HASH);
         runner.sourceHash(OTHER_HASH);
-        writeSegment(SEGMENT_NAME, FRESH_MS, ENOUGH_BYTES);
+        writeSegment(segmentNameAgo(FRESH_MS), 5_000L, ENOUGH_BYTES);
 
         assertFalse(detector(runner).isStreamFrozen(CAM));
         assertTrue(runner.commands.isEmpty());
@@ -187,6 +226,11 @@ class FrozenFrameDetectorTest {
         Path segment = tempDir.resolve(name);
         Files.write(segment, new byte[(int) bytes]);
         Files.setLastModifiedTime(segment, FileTime.fromMillis(System.currentTimeMillis() - ageMs));
+    }
+
+    private String segmentNameAgo(long ageMs) {
+        return CAM + java.time.LocalDateTime.now().minusNanos(ageMs * 1_000_000L).
+                format(java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd_HH-mm-ss")) + ".mkv";
     }
 
     private FrozenFrameDetector detector(ProcessRunner runner) {

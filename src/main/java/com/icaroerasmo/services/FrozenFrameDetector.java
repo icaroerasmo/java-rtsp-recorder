@@ -12,8 +12,12 @@ import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.LocalDateTime;
+import java.time.ZoneId;
+import java.time.format.DateTimeFormatter;
 import java.util.Comparator;
 import java.util.List;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -25,13 +29,16 @@ import java.util.stream.Stream;
  * picture it stores is a copy of the same frozen frame — so file/mtime based health
  * checks stay green forever while the recording is useless.
  * <p>
- * The verdict is taken from the segment that is being written right now, in a single
- * cycle: two frames sampled {@value #FIRST_OFFSET_SECONDS}s and {@value #SECOND_OFFSET_SECONDS}s
- * into the file must hash differently. When both match, a short fresh connection to the
- * camera tells apart a stuck recorder stream (live source shows another picture ->
- * restart) from a genuinely static scene (same picture -> keep recording). Sampling the
- * tail of the file ({@code -sseof}) is deliberately not the primary signal: on a file
- * still being written the seek keeps landing on the same frame.
+ * The verdict is taken from the segment that is being written right now: two frames
+ * sampled {@value #FIRST_OFFSET_SECONDS}s and {@value #SECOND_OFFSET_SECONDS}s into the
+ * file must hash differently. When both match, a short fresh connection to the camera
+ * tells apart a stuck recorder stream (live source shows another picture) from a
+ * genuinely static scene (same picture -> keep recording). The same verdict must repeat
+ * in two consecutive checker cycles before the stream is restarted. Sampling the tail
+ * of the file ({@code -sseof}) is deliberately not the primary signal: on a file still
+ * being written the seek keeps landing on the same frame. The segment age comes from
+ * the timestamp in its name, because the frozen file keeps being written and its mtime
+ * never gets old.
  * <p>
  * Every external call is bounded by {@value #PROCESS_TIMEOUT_MS}ms and anything that
  * cannot be measured (missing file, unreadable segment, timeout, no MD5 on the output)
@@ -58,10 +65,22 @@ public class FrozenFrameDetector {
     /** Same convention used by FfmpegUtil: <cameraName>YYYY-MM-DD_HH-MM-SS.mkv */
     private static final Pattern SEGMENT_NAME_PATTERN = Pattern.compile(
             "(.+)(\\d{4})-(\\d{2})-(\\d{2})_(\\d{2})-(\\d{2})-(\\d{2})\\.mkv");
+    private static final DateTimeFormatter SEGMENT_TIME_FORMAT = DateTimeFormatter.ofPattern(
+            "yyyy-MM-dd_HH-mm-ss");
+
+    /**
+     * A stuck stream repeats the same frame for hours, so waiting one more checker
+     * cycle is cheap and avoids restarting a healthy camera exactly when a genuinely
+     * still scene starts to move.
+     */
+    private static final int CONSECUTIVE_CANDIDATES_REQUIRED = 2;
 
     private final JavaRtspProperties javaRtspProperties;
     private final PropertiesUtil propertiesUtil;
     private final ProcessRunner processRunner;
+
+    /** camName -> "segmentFileName|frozenMd5" seen in the previous cycle. */
+    private final ConcurrentHashMap<String, String> pendingCandidates = new ConcurrentHashMap<>();
 
     /**
      * @return {@code true} only when the recorded frames are frozen while the live
@@ -74,9 +93,11 @@ public class FrozenFrameDetector {
             return check(camName);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
+            pendingCandidates.remove(camName);
             log.debug("Cam {}: frozen frame check interrupted.", camName);
             return false;
         } catch (Exception e) {
+            pendingCandidates.remove(camName);
             log.debug("Cam {}: frozen frame check is indeterminate: {}", camName, e.toString());
             return false;
         }
@@ -93,16 +114,19 @@ public class FrozenFrameDetector {
                 orElse(null);
 
         if (camera == null || !camera.isEnabled()) {
+            pendingCandidates.remove(camName);
             return false;
         }
 
         final Path segment = latestSegment(storageProperties.getTmpFolder(), camName);
         if (segment == null) {
+            pendingCandidates.remove(camName);
             log.debug("Cam {}: no segment found to sample for frozen frames.", camName);
             return false;
         }
 
         if (!hasEnoughData(camName, segment)) {
+            pendingCandidates.remove(camName);
             return false;
         }
 
@@ -110,12 +134,14 @@ public class FrozenFrameDetector {
         final String secondFrame = hashAt(segment, SECOND_OFFSET_SECONDS);
 
         if (firstFrame == null || secondFrame == null) {
+            pendingCandidates.remove(camName);
             log.debug("Cam {}: could not sample two frames of {} (indeterminate), skipping frozen check.",
                     camName, segment.getFileName());
             return false;
         }
 
         if (!firstFrame.equals(secondFrame)) {
+            pendingCandidates.remove(camName);
             log.debug("Cam {}: frames {}s apart inside {} are different — stream is producing new pictures.",
                     camName, SECOND_OFFSET_SECONDS - FIRST_OFFSET_SECONDS, segment.getFileName());
             return false;
@@ -126,23 +152,42 @@ public class FrozenFrameDetector {
         // to the camera is what tells those two cases apart.
         final String sourceFrame = hashFromSource(camera);
         if (sourceFrame == null) {
+            pendingCandidates.remove(camName);
             log.debug("Cam {}: could not sample the live source (indeterminate), skipping frozen check.", camName);
             return false;
         }
 
-        if (!sourceFrame.equals(firstFrame)) {
-            log.warn("Cam {}: {} repeats the same frame (md5 {}) while the live source shows another one (md5 {}). Recorder connection is stuck.",
-                    camName, segment.getFileName(), firstFrame, sourceFrame);
-            return true;
+        if (sourceFrame.equals(firstFrame)) {
+            pendingCandidates.remove(camName);
+            log.debug("Cam {}: repeated frames match the live source — scene is static, keeping the stream.", camName);
+            return false;
         }
 
-        log.debug("Cam {}: repeated frames match the live source — scene is static, keeping the stream.", camName);
-        return false;
+        // Require the same verdict in two consecutive checker cycles: a scene that
+        // was still and just started moving can otherwise look frozen for one cycle.
+        final String candidate = segment.getFileName() + "|" + firstFrame;
+        final String previous = pendingCandidates.put(camName, candidate);
+
+        if (!candidate.equals(previous)) {
+            log.warn("Cam {}: {} repeats frame md5 {} while the live source shows {}. Waiting for a second cycle before restarting.",
+                    camName, segment.getFileName(), firstFrame, sourceFrame);
+            return false;
+        }
+
+        pendingCandidates.remove(camName);
+        log.warn("Cam {}: {} repeats the same frame (md5 {}) while the live source shows another one (md5 {}). Recorder connection is stuck.",
+                camName, segment.getFileName(), firstFrame, sourceFrame);
+        return true;
     }
 
     private boolean hasEnoughData(String camName, Path segment) {
         final File file = segment.toFile();
-        final long ageMs = System.currentTimeMillis() - file.lastModified();
+        // The frozen file keeps growing and its mtime keeps moving, so the age must
+        // come from the timestamp in the name (segment start), not from lastModified.
+        final long segmentStartMs = segmentStartMs(segment);
+        final long ageMs = segmentStartMs < 0
+                ? System.currentTimeMillis() - file.lastModified()
+                : System.currentTimeMillis() - segmentStartMs;
 
         if (ageMs < MIN_SEGMENT_AGE_MS) {
             log.debug("Cam {}: segment {} is only {}ms old (< {}ms), not enough data to sample yet — skipping.",
@@ -182,6 +227,27 @@ public class FrozenFrameDetector {
         final String fileName = path.getFileName().toString();
         final Matcher matcher = SEGMENT_NAME_PATTERN.matcher(fileName);
         return matcher.matches() && camName.equals(matcher.group(1));
+    }
+
+    /** Segment start instant read from the file name, or -1 when it cannot be parsed. */
+    private long segmentStartMs(Path segment) {
+        final Matcher matcher = SEGMENT_NAME_PATTERN.matcher(segment.getFileName().toString());
+
+        if (!matcher.matches()) {
+            return -1;
+        }
+
+        try {
+            return LocalDateTime.parse(
+                    matcher.group(2) + "-" + matcher.group(3) + "-" + matcher.group(4) + "_"
+                            + matcher.group(5) + "-" + matcher.group(6) + "-" + matcher.group(7),
+                    SEGMENT_TIME_FORMAT).
+                    atZone(ZoneId.systemDefault()).
+                    toInstant().
+                    toEpochMilli();
+        } catch (RuntimeException e) {
+            return -1;
+        }
     }
 
     private String hashAt(Path segment, int offsetSeconds) throws IOException, InterruptedException {
