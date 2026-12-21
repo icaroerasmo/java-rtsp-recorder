@@ -17,12 +17,21 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.verifyNoMoreInteractions;
+import static org.mockito.Mockito.when;
 
 class CamCheckerScheduledTaskTest {
 
@@ -141,6 +150,69 @@ class CamCheckerScheduledTaskTest {
         // The frozen detector reuses the existing kill/restart path, no duplicate logic.
         assertTrue(recorder.started.contains("g"));
         assertTrue(detector.checked.contains("g"));
+    }
+
+    /**
+     * A false positive must never spread: the checker walks every camera, but only
+     * the one whose stream is frozen may be killed, notified and restarted — the
+     * healthy recordings keep running untouched.
+     */
+    @Test
+    void onlyTheCameraWithAFrozenStreamIsRestarted(@TempDir Path tempDir) throws IOException {
+        final List<String> names = List.of("garagem1", "garagem2", "garagem3", "area_de_servico");
+
+        RtspProperties rtspProperties = new RtspProperties();
+        rtspProperties.setCameras(names.stream().map(CamCheckerScheduledTaskTest::camera).toList());
+
+        StorageProperties storageProperties = new StorageProperties();
+        storageProperties.setTmpFolder(tempDir.toString());
+
+        JavaRtspProperties props =
+                new JavaRtspProperties(rtspProperties, storageProperties, new RcloneProperties());
+
+        // Every camera is running, aged past the cooldown and producing segments, so
+        // the frozen frame detector is the only check left to influence the verdict.
+        FutureStorage futureStorage = new FutureStorage();
+        Map<String, Process> processes = new HashMap<>();
+
+        for (String name : names) {
+            futureStorage.put(name, "main", new RunningFuture());
+            futureStorage.putStartTime(name, System.currentTimeMillis() - TimeUnit.MINUTES.toMillis(16));
+            Files.write(tempDir.resolve("." + name + "_done_segments"), new byte[]{1});
+
+            Process process = mock(Process.class);
+            processes.put(name, process);
+            futureStorage.putProcess(name, process);
+        }
+
+        FrozenFrameDetector frozenFrameDetector = mock(FrozenFrameDetector.class);
+        when(frozenFrameDetector.isStreamFrozen("garagem2")).thenReturn(true);
+
+        NotificationPublisher publisher = mock(NotificationPublisher.class);
+        FfmpegService ffmpegService = mock(FfmpegService.class);
+        CamCheckerScheduledTask task = new CamCheckerScheduledTask(
+                publisher, props, futureStorage, ffmpegService, new PropertiesUtil(), frozenFrameDetector);
+
+        task.checkIfCamsAreOnline();
+
+        // The detector is consulted for every camera...
+        for (String name : names) {
+            verify(frozenFrameDetector).isStreamFrozen(name);
+        }
+
+        // ... but only the failing one goes through the kill/restart path.
+        verify(processes.get("garagem2")).destroyForcibly();
+        verify(publisher).publishText(MessagesEnum.CAM_CHECKER_NOT_RECORDING, "garagem2");
+        verify(ffmpegService).start("garagem2");
+        assertNull(futureStorage.getProcess("garagem2"));
+
+        // The healthy cameras are never touched: no kill, no notice, no restart.
+        verifyNoInteractions(processes.get("garagem1"), processes.get("garagem3"),
+                processes.get("area_de_servico"));
+        verifyNoMoreInteractions(publisher, ffmpegService);
+        assertNotNull(futureStorage.getProcess("garagem1"));
+        assertNotNull(futureStorage.getProcess("garagem3"));
+        assertNotNull(futureStorage.getProcess("area_de_servico"));
     }
 
     @Test

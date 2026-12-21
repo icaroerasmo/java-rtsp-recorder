@@ -12,8 +12,14 @@ import java.util.concurrent.TimeUnit;
 
 /**
  * Default {@link ProcessRunner}: spawns the command with {@link ProcessBuilder},
- * drains stdout on a virtual thread (so a chatty command can never fill the pipe
- * buffer and deadlock the timeout) and always destroys the process in the end.
+ * drains the merged output on a virtual thread (so a chatty command can never fill
+ * the pipe buffer and deadlock the timeout) and always destroys the process in the
+ * end.
+ * <p>
+ * Standard error is merged into the returned text instead of being discarded:
+ * ffmpeg writes diagnostic reports such as the PSNR summary on stderr, and callers
+ * parse specific lines ({@code MD5=}, {@code average:}), so interleaved log lines
+ * are harmless.
  */
 @Log4j2
 @Component
@@ -23,7 +29,7 @@ public class ExternalProcessRunner implements ProcessRunner {
     public String run(List<String> command, long timeoutMs) throws IOException, InterruptedException {
 
         final Process process = new ProcessBuilder(command).
-                redirectError(ProcessBuilder.Redirect.DISCARD).
+                redirectErrorStream(true).
                 start();
 
         final ByteArrayOutputStream output = new ByteArrayOutputStream();
