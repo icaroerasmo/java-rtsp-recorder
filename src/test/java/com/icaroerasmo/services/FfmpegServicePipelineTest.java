@@ -90,7 +90,8 @@ class FfmpegServicePipelineTest {
                 futureStorage, ffmpegUtil, publisher);
         mover = new FileMoverScheduledTask(ffmpegUtil, javaRtspProperties, propertiesUtil);
         checker = new CamCheckerScheduledTask(
-                publisher, javaRtspProperties, futureStorage, service, propertiesUtil);
+                publisher, javaRtspProperties, futureStorage, service, propertiesUtil,
+                new HealthyFrozenFrameDetector());
     }
 
     @AfterEach
@@ -286,5 +287,17 @@ class FfmpegServicePipelineTest {
         camera.setName(name);
         camera.setUrl("rtsp://user:pass@192.168.0.10:8554/live");
         return camera;
+    }
+
+    /** Keeps the pipeline test focused on recording: no frozen-frame restarts here. */
+    private static class HealthyFrozenFrameDetector extends FrozenFrameDetector {
+        private HealthyFrozenFrameDetector() {
+            super(null, null, null);
+        }
+
+        @Override
+        public boolean isStreamFrozen(String camName) {
+            return false;
+        }
     }
 }
