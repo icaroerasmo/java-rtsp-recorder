@@ -64,6 +64,8 @@ class FfmpegServiceTest {
         storageProperties.setTmpFolder(tmpFolder.toString());
         storageProperties.setRecordsFolder(recordsFolder.toString());
         storageProperties.setMaxRecordsFolderSize("10GB");
+        // Keep the small-segment filter out of the way: these tests move tiny files.
+        storageProperties.setMinSegmentSize("0B");
 
         RtspProperties rtspProperties = new RtspProperties();
         JavaRtspProperties javaRtspProperties =

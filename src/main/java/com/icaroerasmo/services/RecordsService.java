@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.icaroerasmo.dto.VideoRecord;
 import com.icaroerasmo.properties.RcloneProperties;
 import com.icaroerasmo.properties.StorageProperties;
+import com.icaroerasmo.util.PropertiesUtil;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.log4j.Log4j2;
 import org.springframework.stereotype.Service;
@@ -32,7 +33,8 @@ import java.util.stream.Stream;
 /**
  * Lists recorded video segments from the local records folder and from Google
  * Drive (via {@code rclone lsjson}). Local files win over remote ones when the
- * filename matches.
+ * filename matches. Segments smaller than {@code storage.min-segment-size} are
+ * the leftovers of a camera failure and are omitted from both listings.
  */
 @Service
 @Log4j2
@@ -46,6 +48,7 @@ public class RecordsService {
     private final RcloneProperties rcloneProperties;
     private final StorageProperties storageProperties;
     private final ObjectMapper objectMapper;
+    private final PropertiesUtil propertiesUtil;
 
     /** Caps concurrent thumbnail generation so a burst of requests can't exhaust the process/thread limits. */
     private final Semaphore thumbnailSemaphore = new Semaphore(4);
@@ -202,6 +205,7 @@ public class RecordsService {
             log.warn("Local records folder not found: {}", recordsFolder);
             return result;
         }
+        final long minSegmentSizeInBytes = minSegmentSizeBytes();
         try (Stream<Path> stream = Files.walk(recordsFolder)) {
             stream.filter(Files::isRegularFile)
                     .filter(p -> p.getFileName().toString().endsWith(".mkv"))
@@ -211,13 +215,21 @@ public class RecordsService {
                         if (record == null) {
                             return;
                         }
-                        record.setLocalPath(path.toString());
-                        record.setLocal(true);
+                        Long size;
                         try {
-                            record.setSize(Files.size(path));
+                            size = Files.size(path);
                         } catch (IOException ignored) {
                             // keep size 0 when unreadable
+                            size = null;
                         }
+                        if (size != null && size < minSegmentSizeInBytes) {
+                            log.debug("Omitting local segment {} below minimum size ({} bytes)",
+                                    filename, size);
+                            return;
+                        }
+                        record.setLocalPath(path.toString());
+                        record.setLocal(true);
+                        record.setSize(size != null ? size : 0L);
                         result.add(record);
                     });
         } catch (IOException e) {
@@ -228,6 +240,7 @@ public class RecordsService {
 
     private List<VideoRecord> listDrive() {
         List<VideoRecord> result = new ArrayList<>();
+        final long minSegmentSizeInBytes = minSegmentSizeBytes();
         try {
             String json = runRcloneLsjson();
             JsonNode root = objectMapper.readTree(json);
@@ -246,8 +259,13 @@ public class RecordsService {
                 if (record == null) {
                     continue;
                 }
+                long size = node.path("Size").asLong(0);
+                if (size < minSegmentSizeInBytes) {
+                    log.debug("Omitting Drive segment {} below minimum size ({} bytes)", name, size);
+                    continue;
+                }
                 record.setDrivePath(node.path("Path").asText());
-                record.setSize(node.path("Size").asLong(0));
+                record.setSize(size);
                 record.setLocal(false);
                 result.add(record);
             }
@@ -258,6 +276,17 @@ public class RecordsService {
             throw new IllegalStateException("Failed to list Drive records", e);
         }
         return result;
+    }
+
+    /**
+     * Minimum size a segment must reach to be listed. Anything below it is a
+     * leftover of a camera failure (a few KB of muxed video) and is omitted from
+     * the records menu even when it is still on disk or on the Drive.
+     */
+    private long minSegmentSizeBytes() {
+        return propertiesUtil.storageUnitConverterOrDefault(
+                storageProperties.getMinSegmentSize(), "B",
+                StorageProperties.DEFAULT_MIN_SEGMENT_SIZE);
     }
 
     private VideoRecord toRecord(String filename, boolean local) {
@@ -293,7 +322,8 @@ public class RecordsService {
         return new Parsed(camera, filename, timestamp, year, month, day, hour);
     }
 
-    private String runRcloneLsjson() throws IOException, InterruptedException {
+    /** Package-visible so tests can stub the Drive listing without spawning rclone. */
+    String runRcloneLsjson() throws IOException, InterruptedException {
         List<String> command = new ArrayList<>();
         command.add("rclone");
         command.add("lsjson");

@@ -157,6 +157,15 @@ public class FfmpegUtil {
                 propertiesUtil.storageUnitConverter(
                         storageProperties.getMaxRecordsFolderSize(), "B");
 
+        // Segments below this size are leftovers of a camera failure: they hold no
+        // usable video and must never reach records (nor the Drive sync).
+        final long minSegmentSizeInBytes =
+                propertiesUtil.storageUnitConverterOrDefault(
+                        storageProperties.getMinSegmentSize(), "B",
+                        StorageProperties.DEFAULT_MIN_SEGMENT_SIZE);
+
+        final AtomicLong discardedSegments = new AtomicLong();
+
         // The whole records tree used to be walked once PER FILE. Keep a running
         // total for the batch instead and only re-list files when the cap is hit.
         final AtomicLong recordsSize = new AtomicLong(propertiesUtil.sizeOfFile(recordsFolder));
@@ -166,13 +175,21 @@ public class FfmpegUtil {
             filter(entry -> Files.exists(entry.getValue())).
             sorted(filesNamesComparator()).
             map(filesPathMapper(recordsFolder)).
-            forEachOrdered(filesMover(recordsFolder, indexFile, maxFolderSizeInBytes, recordsSize));
+            forEachOrdered(filesMover(recordsFolder, indexFile, maxFolderSizeInBytes, recordsSize,
+                    minSegmentSizeInBytes, discardedSegments));
+
+        if(discardedSegments.get() > 0) {
+            log.info("Discarded {} segment(s) smaller than {} bytes ({})",
+                    discardedSegments.get(), minSegmentSizeInBytes,
+                    storageProperties.getMinSegmentSize());
+        }
 
         log.info("Done moving files to records folder");
     }
 
     private Consumer<Map.Entry<Path, Path>> filesMover(
-            Path recordsFolder, Path indexFile, long maxFolderSizeInBytes, AtomicLong recordsSize) {
+            Path recordsFolder, Path indexFile, long maxFolderSizeInBytes, AtomicLong recordsSize,
+            long minSegmentSizeInBytes, AtomicLong discardedSegments) {
         return (entry) -> {
 
             final Path originPath = entry.getKey();
@@ -181,6 +198,11 @@ public class FfmpegUtil {
             log.info("Moving file: {} to {}", entry.getKey(), entry.getValue());
 
             long sizeOfFile = propertiesUtil.sizeOfFile(originPath);
+
+            if(sizeOfFile < minSegmentSizeInBytes) {
+                discardSmallSegment(originPath, sizeOfFile, minSegmentSizeInBytes, discardedSegments);
+                return;
+            }
 
             String indexLine;
 
@@ -233,6 +255,28 @@ public class FfmpegUtil {
                 log.error("Error when trying to move file: {}.", entry.getKey());
             }
         };
+    }
+
+    /**
+     * Drops a segment that is too small to be useful (a camera failure produces a few
+     * KB of muxed video instead of tens of MB). The file is deleted from tmp so it is
+     * never moved to records, never indexed and never synced to the Drive. Callers only
+     * hand over segments that are already closed (done-segments list or stale orphans),
+     * so the muxer is no longer writing them.
+     */
+    private void discardSmallSegment(
+            Path segment, long sizeOfFile, long minSegmentSizeInBytes, AtomicLong discardedSegments) {
+        log.warn("Discarding segment below minimum size: {} ({} bytes < {} bytes)",
+                segment.getFileName(), sizeOfFile, minSegmentSizeInBytes);
+        try {
+            if(Files.deleteIfExists(segment)) {
+                discardedSegments.incrementAndGet();
+                log.info("Small segment discarded: {}", segment);
+            }
+        } catch (IOException e) {
+            log.error("Error discarding small segment {}: {}", segment, e.getMessage(), e);
+            log.debug("Error discarding small segment: {}", e.getMessage());
+        }
     }
 
     private Function<Map.Entry<String, Path>, Map.Entry<Path, Path>> filesPathMapper(Path recordsFolder) {
