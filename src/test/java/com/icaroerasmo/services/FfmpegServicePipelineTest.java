@@ -75,6 +75,8 @@ class FfmpegServicePipelineTest {
         storageProperties.setTmpFolder(tmpFolder.toString());
         storageProperties.setRecordsFolder(recordsFolder.toString());
         storageProperties.setMaxRecordsFolderSize("1GB");
+        // The fake ffmpeg writes 1KB segments: disable the small-segment filter.
+        storageProperties.setMinSegmentSize("0B");
 
         JavaRtspProperties javaRtspProperties =
                 new JavaRtspProperties(rtspProperties, storageProperties, new RcloneProperties());

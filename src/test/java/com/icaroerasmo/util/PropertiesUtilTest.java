@@ -96,6 +96,21 @@ class PropertiesUtilTest {
                 () -> propertiesUtil.storageUnitConverter("10MB", "X"));
     }
 
+    // ----------------------------------------------------- storageUnitConverterOrDefault
+
+    @Test
+    void convertsStorageUnitsWhenValueIsValid() {
+        assertEquals(1048576, propertiesUtil.storageUnitConverterOrDefault("1MB", "B", "10MB"));
+        assertEquals(1024, propertiesUtil.storageUnitConverterOrDefault("1KB", "B", "10MB"));
+    }
+
+    @Test
+    void fallsBackToDefaultWhenValueIsInvalid() {
+        assertEquals(10485760, propertiesUtil.storageUnitConverterOrDefault("abc", "B", "10MB"));
+        assertEquals(10485760, propertiesUtil.storageUnitConverterOrDefault("10M", "B", "10MB"));
+        assertEquals(10485760, propertiesUtil.storageUnitConverterOrDefault(null, "B", "10MB"));
+    }
+
     // -------------------------------------------------------------- cameraUrlParser
 
     @Test

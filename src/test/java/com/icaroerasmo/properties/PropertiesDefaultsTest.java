@@ -48,6 +48,7 @@ class PropertiesDefaultsTest {
         assertEquals("/app/data/records", props.getRecordsFolder());
         assertEquals("10G", props.getMaxRecordsFolderSize());
         assertEquals("20d", props.getMaxAgeRemoteVideoFiles());
+        assertEquals("1MB", props.getMinSegmentSize());
     }
 
     @Test

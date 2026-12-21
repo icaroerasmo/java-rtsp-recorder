@@ -95,6 +95,21 @@ public class PropertiesUtil {
         };
     }
 
+    /**
+     * Same as {@link #storageUnitConverter(String, String)} but never throws: a
+     * malformed value falls back to {@code defaultVal} so a typo in the config
+     * cannot break the file mover or the records listing.
+     */
+    public long storageUnitConverterOrDefault(String val, String targetUnit, String defaultVal) {
+        try {
+            return storageUnitConverter(val, targetUnit);
+        } catch (RuntimeException e) {
+            log.error("Invalid storage unit '{}' for target unit '{}', using default '{}': {}",
+                    val, targetUnit, defaultVal, e.getMessage());
+            return storageUnitConverter(defaultVal, targetUnit);
+        }
+    }
+
     public long sizeOfFile(Path path) {
         return sizeOfFile(path.toFile());
     }

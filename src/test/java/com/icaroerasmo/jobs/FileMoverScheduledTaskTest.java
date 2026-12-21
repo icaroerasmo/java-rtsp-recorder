@@ -186,11 +186,55 @@ class FileMoverScheduledTaskTest {
         assertTrue(Files.exists(tmpFolder.resolve(invalid)));
     }
 
+    @Test
+    void listedSegmentSmallerThanMinimumSizeIsDiscardedNotMoved(@TempDir Path tempDir) throws IOException {
+        Path tmpFolder = Files.createDirectories(tempDir.resolve("tmp"));
+        Path recordsFolder = Files.createDirectories(tempDir.resolve("records"));
+
+        Files.write(tmpFolder.resolve(SEGMENT_FILE), new byte[128]);
+        Files.write(tmpFolder.resolve(".camA_done_segments"), List.of(SEGMENT_FILE));
+
+        moverTask("1MB", tmpFolder, recordsFolder, "camA").filesMover();
+
+        assertFalse(Files.exists(tmpFolder.resolve(SEGMENT_FILE)),
+                "Small segment must be discarded from tmp");
+        assertFalse(fileExistsUnder(recordsFolder, SEGMENT_FILE),
+                "Small segment must never be moved to records");
+    }
+
+    @Test
+    void orphanSegmentSmallerThanMinimumSizeIsDiscardedNotMoved(@TempDir Path tempDir) throws IOException {
+        Path tmpFolder = Files.createDirectories(tempDir.resolve("tmp"));
+        Path recordsFolder = Files.createDirectories(tempDir.resolve("records"));
+
+        String orphan = "camA_2024-05-20_16-00-00.mkv";
+        Files.write(tmpFolder.resolve(orphan), new byte[128]);
+        Files.setLastModifiedTime(tmpFolder.resolve(orphan),
+                FileTime.fromMillis(System.currentTimeMillis() - 3600000));
+
+        // The list references a segment that no longer exists, so only the orphan is evaluated.
+        Files.write(tmpFolder.resolve(".camA_done_segments"), List.of(SEGMENT_FILE));
+
+        moverTask("1MB", tmpFolder, recordsFolder, "camA").filesMover();
+
+        assertFalse(Files.exists(tmpFolder.resolve(orphan)),
+                "Small orphan must be discarded from tmp");
+        assertFalse(fileExistsUnder(recordsFolder, orphan),
+                "Small orphan must never be moved to records");
+    }
+
     private static FileMoverScheduledTask moverTask(Path tmpFolder, Path recordsFolder, String... cameraNames) {
+        // These tests move 1-byte segments on purpose: disable the small-segment filter.
+        return moverTask("0B", tmpFolder, recordsFolder, cameraNames);
+    }
+
+    private static FileMoverScheduledTask moverTask(
+            String minSegmentSize, Path tmpFolder, Path recordsFolder, String... cameraNames) {
         StorageProperties storageProperties = new StorageProperties();
         storageProperties.setTmpFolder(tmpFolder.toString());
         storageProperties.setRecordsFolder(recordsFolder.toString());
         storageProperties.setMaxRecordsFolderSize("10GB");
+        storageProperties.setMinSegmentSize(minSegmentSize);
 
         RtspProperties rtspProperties = new RtspProperties();
         rtspProperties.setCameras(Stream.of(cameraNames).map(name -> {
