@@ -5,6 +5,7 @@ import com.icaroerasmo.properties.JavaRtspProperties;
 import com.icaroerasmo.properties.RtspProperties;
 import com.icaroerasmo.properties.StorageProperties;
 import com.icaroerasmo.services.FfmpegService;
+import com.icaroerasmo.services.FrozenFrameDetector;
 import com.icaroerasmo.storage.FutureStorage;
 import com.icaroerasmo.messaging.NotificationPublisher;
 import com.icaroerasmo.util.PropertiesUtil;
@@ -27,6 +28,7 @@ public class CamCheckerScheduledTask {
     private final FutureStorage futureStorage;
     private final FfmpegService ffmpegService;
     private final PropertiesUtil propertiesUtil;
+    private final FrozenFrameDetector frozenFrameDetector;
 
     @Scheduled(fixedDelay = 60000)
     public void checkIfCamsAreOnline() {
@@ -102,8 +104,19 @@ public class CamCheckerScheduledTask {
             log.warn("Cam {} is running but segment list was last updated {}ms ago (threshold: {}ms). Killing zombie and restarting...",
                     camName, segmentListAge, staleThresholdMs);
             killAndRestart(camName);
-        } else {
-            log.debug("Cam {}: segment list updated {}ms ago — healthy", camName, segmentListAge);
+            return;
+        }
+
+        log.debug("Cam {}: segment list updated {}ms ago — healthy", camName, segmentListAge);
+
+        // 4. A stuck RTSP connection keeps closing segments, so the list above stays
+        // fresh forever while every stored frame is the same frozen picture. Sample
+        // two frames from the segment being written and, if they match, compare them
+        // with a fresh connection to the camera before deciding anything.
+        if (frozenFrameDetector.isStreamFrozen(camName)) {
+            log.warn("Cam {}: recorded frames are frozen while the live source still advances. Killing stuck stream and restarting...",
+                    camName);
+            killAndRestart(camName);
         }
     }
 

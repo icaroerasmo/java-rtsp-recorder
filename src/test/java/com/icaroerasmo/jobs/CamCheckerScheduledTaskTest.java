@@ -7,6 +7,7 @@ import com.icaroerasmo.properties.RcloneProperties;
 import com.icaroerasmo.properties.RtspProperties;
 import com.icaroerasmo.properties.StorageProperties;
 import com.icaroerasmo.services.FfmpegService;
+import com.icaroerasmo.services.FrozenFrameDetector;
 import com.icaroerasmo.storage.FutureStorage;
 import com.icaroerasmo.util.PropertiesUtil;
 import org.junit.jupiter.api.Test;
@@ -25,6 +26,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class CamCheckerScheduledTaskTest {
 
+    /** Healthy detector by default; individual tests flip it or inspect its calls. */
+    private final FrozenFrameDetectorStub detector = new FrozenFrameDetectorStub();
+
     @Test
     void exceptionOnOneCameraDoesNotPreventCheckingOthers(@TempDir Path tempDir) throws IOException {
         RtspProperties rtspProperties = new RtspProperties();
@@ -38,7 +42,7 @@ class CamCheckerScheduledTaskTest {
         FutureStorage futureStorage = new FailingFutureStorage("a");
         FfmpegServiceRecorder recorder = new FfmpegServiceRecorder();
         CamCheckerScheduledTask task = new CamCheckerScheduledTask(
-                new NotificationPublisherStub(), props, futureStorage, recorder, new PropertiesUtil());
+                new NotificationPublisherStub(), props, futureStorage, recorder, new PropertiesUtil(), detector);
 
         task.checkIfCamsAreOnline();
 
@@ -63,7 +67,7 @@ class CamCheckerScheduledTaskTest {
 
         FfmpegServiceRecorder recorder = new FfmpegServiceRecorder();
         CamCheckerScheduledTask task = new CamCheckerScheduledTask(
-                new NotificationPublisherStub(), props, futureStorage, recorder, new PropertiesUtil());
+                new NotificationPublisherStub(), props, futureStorage, recorder, new PropertiesUtil(), detector);
 
         task.checkIfCamsAreOnline();
 
@@ -82,7 +86,7 @@ class CamCheckerScheduledTaskTest {
                 new JavaRtspProperties(rtspProperties, storageProperties, new RcloneProperties());
         FfmpegServiceRecorder recorder = new FfmpegServiceRecorder();
         CamCheckerScheduledTask task = new CamCheckerScheduledTask(
-                new NotificationPublisherStub(), props, new FutureStorage(), recorder, new PropertiesUtil());
+                new NotificationPublisherStub(), props, new FutureStorage(), recorder, new PropertiesUtil(), detector);
 
         task.checkIfCamsAreOnline();
 
@@ -105,10 +109,60 @@ class CamCheckerScheduledTaskTest {
         // Not running at all: an enabled camera would be restarted here.
         FfmpegServiceRecorder recorder = new FfmpegServiceRecorder();
         CamCheckerScheduledTask task = new CamCheckerScheduledTask(
-                new NotificationPublisherStub(), props, new FutureStorage(), recorder, new PropertiesUtil());
+                new NotificationPublisherStub(), props, new FutureStorage(), recorder, new PropertiesUtil(), detector);
 
         task.checkIfCamsAreOnline();
 
+        assertTrue(recorder.started.isEmpty());
+    }
+
+    @Test
+    void frozenFramesRestartTheCameraThroughTheSameKillPath(@TempDir Path tempDir) throws IOException {
+        RtspProperties rtspProperties = new RtspProperties();
+        rtspProperties.setCameras(List.of(camera("g")));
+
+        StorageProperties storageProperties = new StorageProperties();
+        storageProperties.setTmpFolder(tempDir.toString());
+
+        JavaRtspProperties props =
+                new JavaRtspProperties(rtspProperties, storageProperties, new RcloneProperties());
+        FutureStorage futureStorage = new FutureStorage();
+        futureStorage.put("g", "main", new RunningFuture());
+        futureStorage.putStartTime("g", System.currentTimeMillis() - 16 * 60000L);
+        Files.write(tempDir.resolve(".g_done_segments"), new byte[]{1});
+
+        detector.result = true;
+        FfmpegServiceRecorder recorder = new FfmpegServiceRecorder();
+        CamCheckerScheduledTask task = new CamCheckerScheduledTask(
+                new NotificationPublisherStub(), props, futureStorage, recorder, new PropertiesUtil(), detector);
+
+        task.checkIfCamsAreOnline();
+
+        // The frozen detector reuses the existing kill/restart path, no duplicate logic.
+        assertTrue(recorder.started.contains("g"));
+        assertTrue(detector.checked.contains("g"));
+    }
+
+    @Test
+    void disabledCameraNeverReachesTheFrozenDetector(@TempDir Path tempDir) {
+        RtspProperties.Camera disabled = camera("h");
+        disabled.setEnabled(false);
+
+        RtspProperties rtspProperties = new RtspProperties();
+        rtspProperties.setCameras(List.of(disabled));
+
+        StorageProperties storageProperties = new StorageProperties();
+        storageProperties.setTmpFolder(tempDir.toString());
+
+        JavaRtspProperties props =
+                new JavaRtspProperties(rtspProperties, storageProperties, new RcloneProperties());
+        FfmpegServiceRecorder recorder = new FfmpegServiceRecorder();
+        CamCheckerScheduledTask task = new CamCheckerScheduledTask(
+                new NotificationPublisherStub(), props, new FutureStorage(), recorder, new PropertiesUtil(), detector);
+
+        task.checkIfCamsAreOnline();
+
+        assertTrue(detector.checked.isEmpty());
         assertTrue(recorder.started.isEmpty());
     }
 
@@ -130,7 +184,7 @@ class CamCheckerScheduledTaskTest {
 
         FfmpegServiceRecorder recorder = new FfmpegServiceRecorder();
         CamCheckerScheduledTask task = new CamCheckerScheduledTask(
-                new NotificationPublisherStub(), props, futureStorage, recorder, new PropertiesUtil());
+                new NotificationPublisherStub(), props, futureStorage, recorder, new PropertiesUtil(), detector);
 
         task.checkIfCamsAreOnline();
 
@@ -153,7 +207,7 @@ class CamCheckerScheduledTaskTest {
 
         FfmpegServiceRecorder recorder = new FfmpegServiceRecorder();
         CamCheckerScheduledTask task = new CamCheckerScheduledTask(
-                new NotificationPublisherStub(), props, futureStorage, recorder, new PropertiesUtil());
+                new NotificationPublisherStub(), props, futureStorage, recorder, new PropertiesUtil(), detector);
 
         task.checkIfCamsAreOnline();
 
@@ -243,6 +297,22 @@ class CamCheckerScheduledTaskTest {
 
         @Override
         public void stop(String camName) {
+        }
+    }
+
+    /** FrozenFrameDetector that records its calls instead of running ffmpeg. */
+    private static class FrozenFrameDetectorStub extends FrozenFrameDetector {
+        private final List<String> checked = new ArrayList<>();
+        private boolean result = false;
+
+        private FrozenFrameDetectorStub() {
+            super(null, null, null);
+        }
+
+        @Override
+        public boolean isStreamFrozen(String camName) {
+            checked.add(camName);
+            return result;
         }
     }
 }
