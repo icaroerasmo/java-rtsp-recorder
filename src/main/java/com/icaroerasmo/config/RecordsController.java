@@ -12,14 +12,19 @@ import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.MediaTypeFactory;
 import org.springframework.http.ResponseEntity;
+import org.springframework.util.StreamUtils;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
+import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
 
@@ -59,7 +64,7 @@ public class RecordsController {
         if (drivePath == null) {
             return ResponseEntity.notFound().build();
         }
-        return serveRemote(filename, drivePath);
+        return serveRemote(filename, drivePath, rangeHeader);
     }
 
     @GetMapping("/{filename}/thumbnail")
@@ -78,42 +83,94 @@ public class RecordsController {
         Resource resource = new FileSystemResource(path);
         MediaType mediaType = MediaTypeFactory.getMediaType(resource)
                 .orElse(MediaType.APPLICATION_OCTET_STREAM);
+        long total = resource.contentLength();
 
         if (rangeHeader != null && !rangeHeader.isBlank()) {
-            List<HttpRange> ranges = HttpRange.parseRanges(rangeHeader);
+            List<HttpRange> ranges;
+            try {
+                ranges = HttpRange.parseRanges(rangeHeader);
+            } catch (IllegalArgumentException e) {
+                return rangeNotSatisfiable(total);
+            }
             if (!ranges.isEmpty()) {
-                HttpRange range = ranges.get(0);
-                var region = range.toResourceRegion(resource);
+                var region = ranges.get(0).toResourceRegion(resource);
                 long start = region.getPosition();
                 long end = start + region.getCount() - 1;
-                long total = resource.contentLength();
+                if (total == 0 || start < 0 || start >= total || end < start) {
+                    return rangeNotSatisfiable(total);
+                }
+                byte[] slice = readRange(path, start, end);
                 return ResponseEntity.status(HttpStatus.PARTIAL_CONTENT)
                         .contentType(mediaType)
+                        .contentLength(end - start + 1)
                         .header(HttpHeaders.ACCEPT_RANGES, "bytes")
                         .header(HttpHeaders.CONTENT_RANGE, "bytes " + start + "-" + end + "/" + total)
-                        .body(region);
+                        .body(slice);
             }
         }
 
         return ResponseEntity.ok()
                 .contentType(mediaType)
-                .contentLength(resource.contentLength())
+                .contentLength(total)
                 .header(HttpHeaders.ACCEPT_RANGES, "bytes")
                 .body(resource);
     }
 
-    private ResponseEntity<byte[]> serveRemote(String filename, String drivePath) {
+    private ResponseEntity<?> serveRemote(String filename, String drivePath, String rangeHeader) {
+        byte[] bytes;
         try {
-            byte[] bytes = recordsService.readDriveFile(drivePath);
-            MediaType mediaType = MediaTypeFactory.getMediaType(filename)
-                    .orElse(MediaType.APPLICATION_OCTET_STREAM);
-            return ResponseEntity.ok()
-                    .contentType(mediaType)
-                    .contentLength(bytes.length)
-                    .body(bytes);
+            bytes = recordsService.readDriveFile(drivePath);
         } catch (Exception e) {
             log.warn("Failed to stream Drive record {}: {}", filename, e.getMessage());
             return ResponseEntity.status(502).build();
         }
+
+        MediaType mediaType = MediaTypeFactory.getMediaType(filename)
+                .orElse(MediaType.APPLICATION_OCTET_STREAM);
+        long total = bytes.length;
+
+        if (rangeHeader != null && !rangeHeader.isBlank()) {
+            List<HttpRange> ranges;
+            try {
+                ranges = HttpRange.parseRanges(rangeHeader);
+            } catch (IllegalArgumentException e) {
+                return rangeNotSatisfiable(total);
+            }
+            if (!ranges.isEmpty()) {
+                HttpRange range = ranges.get(0);
+                long start = range.getRangeStart(total);
+                long end = range.getRangeEnd(total);
+                if (total == 0 || start < 0 || start >= total || end < start) {
+                    return rangeNotSatisfiable(total);
+                }
+                byte[] slice = Arrays.copyOfRange(bytes, (int) start, (int) end + 1);
+                return ResponseEntity.status(HttpStatus.PARTIAL_CONTENT)
+                        .contentType(mediaType)
+                        .contentLength(end - start + 1)
+                        .header(HttpHeaders.ACCEPT_RANGES, "bytes")
+                        .header(HttpHeaders.CONTENT_RANGE, "bytes " + start + "-" + end + "/" + total)
+                        .body(slice);
+            }
+        }
+
+        return ResponseEntity.ok()
+                .contentType(mediaType)
+                .contentLength(total)
+                .header(HttpHeaders.ACCEPT_RANGES, "bytes")
+                .body(bytes);
+    }
+
+    private byte[] readRange(Path path, long start, long end) throws IOException {
+        try (InputStream in = Files.newInputStream(path);
+             ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+            StreamUtils.copyRange(in, out, start, end);
+            return out.toByteArray();
+        }
+    }
+
+    private ResponseEntity<Void> rangeNotSatisfiable(long total) {
+        return ResponseEntity.status(HttpStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
+                .header(HttpHeaders.CONTENT_RANGE, "bytes */" + total)
+                .build();
     }
 }
