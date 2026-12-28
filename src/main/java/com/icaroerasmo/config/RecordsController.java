@@ -6,6 +6,7 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.log4j.Log4j2;
 import org.springframework.core.io.FileSystemResource;
 import org.springframework.core.io.Resource;
+import org.springframework.core.io.support.ResourceRegion;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpRange;
 import org.springframework.http.HttpStatus;
@@ -87,13 +88,14 @@ public class RecordsController {
 
         if (rangeHeader != null && !rangeHeader.isBlank()) {
             List<HttpRange> ranges;
+            ResourceRegion region;
             try {
                 ranges = HttpRange.parseRanges(rangeHeader);
+                region = ranges.isEmpty() ? null : ranges.get(0).toResourceRegion(resource);
             } catch (IllegalArgumentException e) {
                 return rangeNotSatisfiable(total);
             }
-            if (!ranges.isEmpty()) {
-                var region = ranges.get(0).toResourceRegion(resource);
+            if (region != null) {
                 long start = region.getPosition();
                 long end = start + region.getCount() - 1;
                 if (total == 0 || start < 0 || start >= total || end < start) {

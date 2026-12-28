@@ -128,4 +128,14 @@ class RecordsControllerTest {
                 .andExpect(status().isRequestedRangeNotSatisfiable())
                 .andExpect(header().string(HttpHeaders.CONTENT_RANGE, "bytes */" + data.length));
     }
+
+    @Test
+    void unsatisfiableRangeBeyondEndReturns416NotServerError() throws Exception {
+        when(recordsService.resolveLocalPath(FILENAME)).thenReturn(Optional.of(file));
+
+        mockMvc.perform(get("/api/records/{filename}/stream", FILENAME)
+                        .header(HttpHeaders.RANGE, "bytes=999999999-"))
+                .andExpect(status().isRequestedRangeNotSatisfiable())
+                .andExpect(header().string(HttpHeaders.CONTENT_RANGE, "bytes */" + data.length));
+    }
 }
